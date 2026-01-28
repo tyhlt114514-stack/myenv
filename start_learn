@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# start_learn: source ~/.bashrc, activate conda env, optionally start jupyter and print ready URL
+# Usage: start_learn [-c conda_env] [-j]
+
+set -euo pipefail
+
+# -----------------------------
+# Helper functions
+# -----------------------------
+usage() {
+  cat <<'USAGE'
+Usage:
+  start_learn [-c conda_env] [-j]
+
+Options:
+  -c <conda_env>   Activate conda environment (default: base)
+  -j               Start Jupyter Lab and print ready-to-use URL with token
+  -h               Show help
+
+Examples:
+  start_learn
+  start_learn -c py310
+  start_learn -c py310 -j
+USAGE
+}
+
+die() {
+  # Print errors to stderr
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+# -----------------------------
+# 1) Parse arguments: -c and -j
+# -----------------------------
+ENV_NAME="base"
+START_JUPYTER="false"
+
+while getopts ":c:jh" opt; do
+  case "$opt" in
+    c) ENV_NAME="$OPTARG" ;;
+    j) START_JUPYTER="true" ;;
+    h) usage; exit 0 ;;
+    \?) die "Unknown option: -$OPTARG. Use -h for help." ;;
+    :)  die "Option -$OPTARG requires an argument. Use -h for help." ;;
+  esac
+done
+
+# -----------------------------
+# 2) Source ~/.bashrc (as you required)
+# -----------------------------
+if [[ -f "$HOME/.bashrc" ]]; then
+  # shellcheck disable=SC1090
+  source "$HOME/.bashrc"
+else
+  die "~/.bashrc not found."
+fi
+
+# -----------------------------
+# 3) Make sure 'conda' and 'conda activate' work in this script
+#    In a non-interactive script, conda often isn't fully initialized.
+#    The correct way is to source conda.sh.
+# -----------------------------
+if ! command -v conda >/dev/null 2>&1; then
+  # Try common install paths
+  if [[ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]]; then
+    # shellcheck disable=SC1090
+    source "$HOME/miniconda3/etc/profile.d/conda.sh"
+  elif [[ -f "$HOME/anaconda3/etc/profile.d/conda.sh" ]]; then
+    # shellcheck disable=SC1090
+    source "$HOME/anaconda3/etc/profile.d/conda.sh"
+  else
+    die "conda not found in PATH, and conda.sh not found in ~/miniconda3 or ~/anaconda3. Please adjust the path in this script."
+  fi
+fi
+
+# Even if conda command exists, 'conda activate' still needs conda.sh in many setups.
+# To be safe, attempt to source conda.sh if CONDA_EXE isn't set and conda.sh exists.
+# (This is conservative and avoids breaking well-configured shells.)
+if [[ -z "${CONDA_EXE:-}" ]]; then
+  if [[ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]]; then
+    # shellcheck disable=SC1090
+    source "$HOME/miniconda3/etc/profile.d/conda.sh"
+  elif [[ -f "$HOME/anaconda3/etc/profile.d/conda.sh" ]]; then
+    # shellcheck disable=SC1090
+    source "$HOME/anaconda3/etc/profile.d/conda.sh"
+  fi
+fi
+
+# -----------------------------
+# 4) Activate conda environment
+# -----------------------------
+# If env doesn't exist, conda activate will fail; that's okay: script should stop with an error
+conda activate "$ENV_NAME"
+
+# -----------------------------
+# 5) If -j is set: start Jupyter Lab and print ready-to-use URL
+# -----------------------------
+if [[ "$START_JUPYTER" == "true" ]]; then
+  # Ensure jupyter exists in current env
+  command -v jupyter >/dev/null 2>&1 || die "jupyter not found in env '$ENV_NAME'. Install it: pip install jupyterlab"
+
+  # We prefer python for generating a good random token
+  command -v python >/dev/null 2>&1 || die "python not found in env '$ENV_NAME'."
+
+  # Pick a free port starting from 8888
+  # Use 'ss' if available; if not, fallback to a fixed port (8888).
+  PORT=8888
+  if command -v ss >/dev/null 2>&1; then
+    while ss -lnt | awk '{print $4}' | grep -qE "(:|\\])${PORT}\$"; do
+      PORT=$((PORT + 1))
+      if [[ "$PORT" -gt 8999 ]]; then
+        die "No free port found in 8888-8999."
+      fi
+    done
+  fi
+
+  # Generate token
+  TOKEN="$(python - <<'PY'
+import secrets
+print(secrets.token_urlsafe(24))
+PY
+)"
+
+  # Logs directory
+  LOG_DIR="$HOME/.local/share/start_learn"
+  mkdir -p "$LOG_DIR"
+  LOG_FILE="$LOG_DIR/jupyter_${ENV_NAME}_${PORT}.log"
+
+  # Start Jupyter Lab in background
+  # IMPORTANT:
+  # - bind to 127.0.0.1 so it is NOT exposed to the internet
+  # - force token to our generated TOKEN so we can print a ready URL
+  # - nohup + redirect stdout/stderr to log
+  nohup jupyter lab \
+    --no-browser \
+    --ip=127.0.0.1 \
+    --port="$PORT" \
+    --ServerApp.token="$TOKEN" \
+    --ServerApp.allow_remote_access=False \
+    > "$LOG_FILE" 2>&1 &
+
+  PID=$!
+
+  # Quick check if process is alive
+  sleep 0.6
+  kill -0 "$PID" >/dev/null 2>&1 || die "Jupyter failed to start. Check log: $LOG_FILE"
+
+  echo "Jupyter started: env=$ENV_NAME pid=$PID log=$LOG_FILE"
+  echo "Open in your LOCAL browser (via SSH tunnel):"
+  echo "  http://127.0.0.1:${PORT}/lab?token=${TOKEN}"
+fi
+
+# -----------------------------
+# 6) Drop into a new shell so the activated conda env remains usable interactively
+# -----------------------------
+exec "${SHELL:-/bin/bash}"
+
